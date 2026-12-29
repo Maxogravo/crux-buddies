@@ -1,6 +1,6 @@
 [package]
 name = "crux-buddies"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A cartoon bouldering game for the couch and the local network"
