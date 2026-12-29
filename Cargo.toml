@@ -1,0 +1,24 @@
+[package]
+name = "crux-buddies"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "A cartoon bouldering game for the couch and the local network"
+license = "MIT"
+repository = "https://github.com/Maxogravo/crux-buddies"
+
+[dependencies]
+macroquad = { version = "0.4", features = ["audio"] }
+gilrs = "0.11"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+
+# Physics tests replay whole climbs, so keep dev builds quick to run.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
