@@ -10,7 +10,11 @@ local network with up to 8 climbers. Written in Rust, with every shape and sound
     curl -fsSL https://raw.githubusercontent.com/Maxogravo/crux-buddies/main/install.sh | sh
 
 Then run `crux-buddies`. It goes in `~/.local/bin`, needs no root, and works on 64-bit Intel/AMD and ARM.
-Run the same command again to update. You can [read the script](install.sh) first, or download a build from
+
+When a newer version is out, the game offers to download it and restart. To find out, it asks GitHub for the
+latest release each time it starts. Running the command above again also updates.
+
+You can [read the script](install.sh) first, or download a build from
 [Releases](https://github.com/Maxogravo/crux-buddies/releases).
 
 To uninstall, delete `~/.local/bin/crux-buddies` and, for your saved climbers, `~/.config/crux-buddies`.
@@ -91,6 +95,7 @@ You need [Rust](https://rustup.rs) 1.89 or newer. On Debian or Ubuntu, also
 | `src/net.rs` | network play |
 | `src/draw.rs`, `src/scenery.rs`, `src/audio.rs` | art and sound |
 | `src/input.rs` | controls |
+| `src/update.rs` | finding and installing new versions |
 | `src/profile.rs`, `src/career.rs` | saved climbers and their finished climbs |
 
 ## License

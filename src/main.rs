@@ -11,6 +11,7 @@ mod profile;
 mod scenery;
 mod setter;
 mod sim;
+mod update;
 
 use audio::{Audio, Sfx};
 use career::{Career, Climb};
@@ -22,12 +23,28 @@ use map::{practice, Gym, GYM, LENGTHS, MAPS, MAX_GRADE, ROUTES};
 use net::{Client, Finder, Lost, Server, Spec, View, DANGLING, MAX_LOCAL, PORT};
 use profile::{Profile, BIOS, BIO_LEN, EXTRAS, HAIRS, NAMES, NAME_LEN};
 use sim::{leap_cost, leap_path, leap_velocity, hold_point, holdable, length, snap_hold, steady, Mode};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::OnceLock;
+use update::Version;
 
 /// Joining menu state.
 struct Joining {
     finder: Option<Finder>,
     ip: String,
 }
+
+/// The update pop-up's state.
+struct Updating {
+    version: Version,
+    /// Seconds since the pop-up appeared.
+    age: f32,
+    job: Option<Receiver<Result<PathBuf, String>>>,
+    problem: Option<String>,
+}
+
+/// Set when the game should start again, as the file named here, once its window has closed.
+static RESTART: OnceLock<PathBuf> = OnceLock::new();
 
 /// `App::sel` when the title screen's avatar is chosen rather than a button.
 const AVATAR: usize = usize::MAX;
@@ -36,6 +53,8 @@ const CARD_DELAY: f32 = 1.2;
 
 enum Screen {
     Title,
+    /// A newer version is out.
+    Update(Updating),
     Coop,
     /// Choosing a map, either to host on the LAN or to play solo.
     Maps { lan: bool },
@@ -88,7 +107,7 @@ struct App {
     fx: Fx,
     /// One climber per couch seat, saved at `save_to`.
     profiles: Vec<Profile>,
-    save_to: Option<std::path::PathBuf>,
+    save_to: Option<PathBuf>,
     /// Finished climbs, saved next to the profiles.
     career: Career,
     /// Which page of the career the profile shows; 0 has the newest climbs.
@@ -685,9 +704,63 @@ impl App {
     }
 
     fn settings(&mut self) -> Option<Screen> {
-        match self.submenu("SETTINGS", &["HOW TO PLAY"])? {
+        match self.submenu("SETTINGS", &["HOW TO PLAY", self.sound_label()])? {
             0 => Some(Screen::Help),
+            1 => {
+                self.audio.muted = !self.audio.muted;
+                None
+            }
             _ => Some(Screen::Title),
+        }
+    }
+
+    fn sound_label(&self) -> &'static str {
+        if self.audio.muted { "SOUND: OFF" } else { "SOUND: ON" }
+    }
+
+    /// Offers a newer version, then downloads it. Sets `RESTART` once it's in place.
+    fn update(&mut self, up: &mut Updating, dt: f32) -> Option<Screen> {
+        self.backdrop();
+        let (w, h, u) = (screen_width(), screen_height(), self.u);
+        let mut nav = self.nav();
+        up.age += dt;
+        let r = Rect::new(w * 0.5 - 330.0 * u, h * 0.5 - 200.0 * u, 660.0 * u, 400.0 * u);
+        panel(r, 26.0 * u, 5.0 * u, CREAM);
+        let line = |s: &str, y: f32, size: f32| self.art.text(s, w * 0.5, r.y + y * u, size * u, 0.5, INK, None);
+        self.art.text("UPDATE AVAILABLE", w * 0.5, r.y + 58.0 * u, 46.0 * u, 0.5, hex(0xFF7F6B), Some(INK));
+
+        if let Some(job) = &up.job {
+            line(&format!("GETTING VERSION {}{}", up.version, ".".repeat((self.t * 2.0) as usize % 4)), 190.0, 27.0);
+            line("THE GAME WILL RESTART BY ITSELF", 240.0, 21.0);
+            match job.try_recv() {
+                Ok(Ok(exe)) => _ = RESTART.set(exe),
+                Ok(Err(e)) => (up.job, up.problem) = (None, Some(e)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => (up.job, up.problem) = (None, Some("THE UPDATE STOPPED".into())),
+            }
+            return None;
+        }
+        match &up.problem {
+            Some(e) => line(e, 140.0, 22.0),
+            None => {
+                line(&format!("VERSION {} IS OUT. YOU HAVE {}.", up.version, Version::current()), 125.0, 25.0);
+                line("IT DOWNLOADS, THEN THE GAME RESTARTS.", 163.0, 21.0);
+            }
+        }
+        if up.age < 0.5 {
+            // A press meant for the title screen shouldn't answer this.
+            (nav.ok, nav.click, nav.back) = (None, false, false);
+        }
+        let go = if up.problem.is_some() { "TRY AGAIN" } else { "UPDATE NOW" };
+        let pick = self.menu(&nav, &[go.into(), "LATER".into()], r.y + 220.0 * u, 380.0 * u);
+        match pick {
+            _ if nav.back => Some(Screen::Title),
+            Some((0, _)) => {
+                up.job = Some(update::install(up.version));
+                None
+            }
+            Some(_) => Some(Screen::Title),
+            None => None,
         }
     }
 
@@ -1220,8 +1293,7 @@ impl App {
         if just_opened {
             nav.ok = None; // the Start press that opened the menu
         }
-        let sound = if self.audio.muted { "SOUND: OFF" } else { "SOUND: ON" };
-        let items = ["KEEP CLIMBING".into(), "EDIT CLIMBERS".into(), sound.to_string(), "FULL SCREEN (F11)".into(), "LEAVE".into()];
+        let items = ["KEEP CLIMBING".into(), "EDIT CLIMBERS".into(), self.sound_label().into(), "FULL SCREEN (F11)".into(), "LEAVE".into()];
         let pick = self.menu(&nav, &items, h * 0.5 - 195.0 * u, 400.0 * u);
         let lines = [
             match (&g.server, g.lan, &g.ip) {
@@ -1603,6 +1675,7 @@ async fn play(opt: Options) {
         }
     }
     app.audio.muted = opt.shots.is_some();
+    let news = (opt.demo == 0).then(update::check);
     let mut shot = 0;
     let mut slowest: f32 = 0.0;
     loop {
@@ -1619,9 +1692,17 @@ async fn play(opt: Options) {
             toggle_fullscreen();
         }
         clear_background(INK);
+        app.audio.music(!matches!(screen, Screen::Game(_)), dt).await;
+        if matches!(screen, Screen::Title) {
+            if let Some(version) = news.as_ref().and_then(|n| n.try_recv().ok()) {
+                app.sel = 0;
+                screen = Screen::Update(Updating { version, age: 0.0, job: None, problem: None });
+            }
+        }
 
         let next = match &mut screen {
             Screen::Title => app.title(),
+            Screen::Update(up) => app.update(up, dt),
             Screen::Coop => app.coop(),
             Screen::Maps { lan } => app.maps(*lan),
             Screen::Grade { lan, map } => app.grades(*lan, *map),
@@ -1639,6 +1720,9 @@ async fn play(opt: Options) {
             app.sel = matches!(s, Screen::Editor) as usize; // start on the name row
             app.fx = Fx::default();
             screen = s;
+        }
+        if RESTART.get().is_some() {
+            break;
         }
 
         app.toast.1 -= dt;
@@ -1721,4 +1805,8 @@ fn main() {
         ..Default::default()
     };
     macroquad::Window::from_config(conf, play(opt));
+    if let Some(exe) = RESTART.get() {
+        eprintln!("Updated, but could not restart: {}", update::restart(exe));
+        std::process::exit(1);
+    }
 }
