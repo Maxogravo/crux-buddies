@@ -60,7 +60,10 @@ share a screen. Leave with Select or Backspace.
 type the IP shown on the host's pause screen. The host's firewall must allow UDP port 47777, and everyone
 needs the same version.
 
-**Your climber:** *Settings > Edit climber* sets a name, bio and look for each couch seat.
+## Your profile
+
+Click your avatar in the top right of the menu to change your name, bio and character, and to see your career:
+every climb you've finished, with its time, level, length and setting. Each couch seat has its own profile.
 
 ## Command line
 
@@ -87,7 +90,8 @@ You need [Rust](https://rustup.rs) 1.89 or newer. On Debian or Ubuntu, also
 | `src/bot.rs` | route solver |
 | `src/net.rs` | network play |
 | `src/draw.rs`, `src/scenery.rs`, `src/audio.rs` | art and sound |
-| `src/input.rs`, `src/profile.rs` | controls and saved climbers |
+| `src/input.rs` | controls |
+| `src/profile.rs`, `src/career.rs` | saved climbers and their finished climbs |
 
 ## License
 

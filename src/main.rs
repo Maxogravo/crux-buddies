@@ -2,6 +2,7 @@
 
 mod audio;
 mod bot;
+mod career;
 mod draw;
 mod input;
 mod map;
@@ -12,6 +13,7 @@ mod setter;
 mod sim;
 
 use audio::{Audio, Sfx};
+use career::{Career, Climb};
 use draw::*;
 use gilrs::Button;
 use input::{joint_of, Device, Local, Pads, Taps};
@@ -27,6 +29,11 @@ struct Joining {
     ip: String,
 }
 
+/// `App::sel` when the title screen's avatar is chosen rather than a button.
+const AVATAR: usize = usize::MAX;
+/// Seconds of celebration between topping out and the overview card.
+const CARD_DELAY: f32 = 1.2;
+
 enum Screen {
     Title,
     Coop,
@@ -37,6 +44,7 @@ enum Screen {
     Join(Joining),
     Settings,
     Help,
+    Profile,
     Editor,
     Game(Box<Game>),
 }
@@ -52,6 +60,8 @@ struct Game {
     seen: Vec<View>,
     smooth: Vec<View>,
     waiting: [f32; MAX_LOCAL],
+    /// The climb each seat just finished, and how long ago, until its overview is closed.
+    cards: [Option<(Climb, f32)>; MAX_LOCAL],
     paused: bool,
     editing: bool,
     since_send: f32,
@@ -79,7 +89,11 @@ struct App {
     /// One climber per couch seat, saved at `save_to`.
     profiles: Vec<Profile>,
     save_to: Option<std::path::PathBuf>,
-    /// Whose profile the editor shows.
+    /// Finished climbs, saved next to the profiles.
+    career: Career,
+    /// Which page of the career the profile shows; 0 has the newest climbs.
+    page: usize,
+    /// Whose profile the profile page and the editor show.
     who: usize,
     /// When Backspace next repeats.
     erase_at: f64,
@@ -118,6 +132,7 @@ impl Game {
             seen: vec![],
             smooth: vec![],
             waiting: [0.0; MAX_LOCAL],
+            cards: [None; MAX_LOCAL],
             paused: false,
             editing: false,
             since_send: 1.0,
@@ -137,6 +152,11 @@ impl Game {
         })?;
         let client = Client::connect(server.local()).map_err(|e| e.to_string().to_uppercase())?;
         Ok(Game { outdoors: spec.map != GYM, ..Game::new(Some(server), client, lan, devices) })
+    }
+
+    /// The overview a seat is looking at, once the celebration is over.
+    fn card(&self, slot: u8) -> Option<(Climb, f32)> {
+        self.cards[slot as usize].filter(|c| c.1 > CARD_DELAY)
     }
 
     fn id_of(&self, slot: u8) -> Option<u8> {
@@ -203,7 +223,9 @@ impl App {
         let u = self.u;
         let (h, gap) = (58.0 * u, 17.0 * u);
         let n = items.len();
-        self.sel = self.sel.min(n - 1);
+        if self.sel != AVATAR {
+            self.sel = self.sel.min(n - 1);
+        }
         if nav.step != 0 {
             self.sel = (self.sel as i32 + nav.step).rem_euclid(n as i32) as usize;
             self.audio.play(Sfx::Click, 0.5);
@@ -266,6 +288,241 @@ impl App {
         }
     }
 
+    /// Adds a finished climb to a seat's career.
+    fn record(&mut self, seat: usize, climb: Climb) {
+        self.career[seat].push(climb);
+        let file = self.save_to.as_ref().map(|p| p.with_file_name("career.txt"));
+        if file.is_some_and(|f| career::append(&f, seat, climb).is_err()) {
+            self.say("COULD NOT SAVE YOUR CAREER");
+        }
+    }
+
+    /// A labelled row with an arrow at each end. Returns the middle of the space between the
+    /// arrows, and -1 or 1 if one was clicked.
+    fn arrow_row(&self, nav: &Nav, r: Rect, label: &str, on: bool) -> (f32, i32) {
+        let u = self.u;
+        round_rect(r, 13.0 * u, if on { hex(0xFFD23F) } else { hex(0xFFE7B0) });
+        let mid = r.y + r.h * 0.5;
+        self.art.text(label, r.x + 16.0 * u, mid, 20.0 * u, 0.0, hex(0xC4472F), None);
+        let (left, right) = (r.x + 190.0 * u, r.x + r.w - 26.0 * u);
+        let mut change = 0;
+        for (x, dir) in [(left, -1), (right, 1)] {
+            let tip = 9.0 * u * dir as f32;
+            draw_triangle(vec2(x + tip, mid), vec2(x - tip, mid - 11.0 * u), vec2(x - tip, mid + 11.0 * u), INK);
+            if r.contains(nav.mouse) && nav.click && (nav.mouse.x - x).abs() < 28.0 * u {
+                change += dir;
+            }
+        }
+        ((left + right) * 0.5, change)
+    }
+
+    /// What the first three rows of the profile page and the editor say: player, name, bio.
+    fn who_row(&self, row: usize, on: bool) -> (String, f32) {
+        let blink = if !on { "" } else if (self.t * 2.0).fract() < 0.5 { "_" } else { " " };
+        let p = &self.profiles[self.who];
+        match row {
+            0 => (format!("PLAYER {}", self.who + 1), 22.0),
+            1 => (format!("{}{blink}", p.name), 24.0),
+            _ => (format!("{}{blink}", p.bio), 20.0),
+        }
+    }
+
+    /// Typing and arrow presses for those same three rows.
+    fn edit_who(&mut self, change: i32) {
+        // Always read typing, so keys pressed on other rows don't pile up.
+        let p = &mut self.profiles[self.who];
+        let mut scrap = String::new();
+        let (text, max) = match self.sel {
+            1 => (&mut p.name, NAME_LEN),
+            2 => (&mut p.bio, BIO_LEN),
+            _ => (&mut scrap, BIO_LEN),
+        };
+        let upper = self.sel == 1;
+        Self::typing(&mut self.erase_at, text, max, upper, |c| c.is_ascii_graphic() || c == ' ');
+        if change == 0 {
+            return;
+        }
+        let preset = |text: &mut String, list: &[&str]| {
+            let at = list.iter().position(|s| s == text);
+            let next = at.map_or(0, |i| (i as i32 + change).rem_euclid(list.len() as i32) as usize);
+            *text = list[next].into();
+        };
+        match self.sel {
+            0 => self.who = (self.who as i32 + change).rem_euclid(MAX_LOCAL as i32) as usize,
+            1 => preset(&mut p.name, &NAMES),
+            2 => preset(&mut p.bio, &BIOS),
+            _ => {}
+        }
+    }
+
+    /// A climber standing still at x = 1, for portraits.
+    fn model(&self, p: &Profile, facing: f32) -> View {
+        let mut model = sim::Player::new(practice(), 0, p.clone(), Default::default());
+        for v in [&mut model.s, &mut model.h].into_iter().chain(&mut model.limb) {
+            v.x -= 1.0;
+        }
+        model.facing = facing;
+        let mut view = View::of(&model);
+        for hand in 0..2 {
+            view.limb[hand][1] += (self.t * 2.2).sin() * 0.015;
+        }
+        view
+    }
+
+    /// A live preview of the climber being edited, with their name and bio.
+    fn portrait(&self, card: Rect, mouse: Vec2) {
+        let u = self.u;
+        panel(card, 20.0 * u, 4.0 * u, hex(0x7ED0D6));
+        let p = self.profiles[self.who].clean();
+        let stand = card.h - 196.0 * u;
+        let floor = Rect::new(card.x, card.y + stand, card.w, 40.0 * u);
+        draw_rectangle(floor.x, floor.y, floor.w, floor.h, hex(0x3C6FD1));
+        draw_rectangle(floor.x, floor.y, floor.w, 4.0 * u, INK);
+        let k = (stand / 2.15).min(200.0 * u); // room for the tallest hair
+        let view = self.model(&p, if mouse.x < card.x + card.w * 0.5 { -1.0 } else { 1.0 });
+        let cam = Cam { rect: Rect::new(card.x, card.y, card.w, stand + 6.0 * u + FLOOR_SHOWN * k), x: 0.0, y: 0.0, k };
+        climber(&cam, &view, self.t);
+        let mid = card.x + card.w * 0.5;
+        self.art.text(&p.name, mid, floor.y + 72.0 * u, 36.0 * u, 0.5, shade(tag_color(&p.look), 1.1), Some(INK));
+        for (i, line) in two_lines(&p.bio).iter().enumerate() {
+            self.art.text(line, mid, floor.y + (118.0 + i as f32 * 28.0) * u, 20.0 * u, 0.5, INK, None);
+        }
+    }
+
+    /// The first player's face in the corner of the title screen. True when clicked.
+    fn avatar(&mut self, nav: &Nav) -> bool {
+        let u = self.u;
+        let mut r = Rect::new(screen_width() - 126.0 * u, 26.0 * u, 100.0 * u, 100.0 * u);
+        let hover = r.contains(nav.mouse);
+        if hover && (nav.moved || nav.click) {
+            self.sel = AVATAR;
+        }
+        let on = self.sel == AVATAR;
+        if on {
+            r.y -= 3.0 * u;
+        }
+        panel(r, 24.0 * u, 5.0 * u, if on { hex(0xFFD23F) } else { hex(0x7ED0D6) });
+        let p = self.profiles[0].clean();
+        let view = self.model(&p, if nav.mouse.x < r.x { -1.0 } else { 1.0 });
+        // Close on the face; anything below the frame is cut off.
+        let k = 118.0 * u;
+        let head = view.s[1] + 0.27;
+        let cam = Cam { rect: r, x: view.s[0], y: head + FLOOR_SHOWN - r.h / k * 0.5, k };
+        clip(Some(r));
+        climber(&cam, &view, self.t);
+        clip(None);
+        self.art.text(&p.name, r.x + r.w * 0.5, r.y + r.h + 24.0 * u, 20.0 * u, 0.5, CREAM, Some(INK));
+        hover && nav.click
+    }
+
+    /// Who you are and everything you've climbed.
+    fn profile(&mut self) -> Option<Screen> {
+        const CAREER: usize = 3;
+        const EDIT: usize = 4;
+        const BACK: usize = 5;
+        const SHOWN: usize = 9;
+        self.backdrop();
+        let (w, h, u) = (screen_width(), screen_height(), self.u);
+        let nav = self.nav();
+        if nav.step != 0 {
+            self.sel = (self.sel as i32 + nav.step).rem_euclid(BACK as i32 + 1) as usize;
+            self.audio.play(Sfx::Click, 0.5);
+        }
+        let frame = Rect::new(w * 0.5 - 600.0 * u, h * 0.5 - 370.0 * u, 1200.0 * u, 740.0 * u);
+        panel(frame, 28.0 * u, 5.0 * u, CREAM);
+        self.art.text("YOUR PROFILE", w * 0.5, frame.y + 44.0 * u, 44.0 * u, 0.5, hex(0xFF7F6B), Some(INK));
+
+        let pages = self.career[self.who].len().div_ceil(SHOWN).max(1);
+        self.page = self.page.min(pages - 1);
+        let mut change = nav.side;
+        let (x, wide) = (frame.x + 430.0 * u, 735.0 * u);
+        for (i, label) in ["CLIMBER", "NAME", "BIO", "CAREER"].iter().enumerate() {
+            let gap = if i == CAREER { 14.0 } else { 0.0 };
+            let r = Rect::new(x, frame.y + (88.0 + i as f32 * 53.0 + gap) * u, wide, 43.0 * u);
+            if r.contains(nav.mouse) && (nav.moved || nav.click) {
+                self.sel = i;
+            }
+            let on = self.sel == i;
+            let (centre, clicked) = self.arrow_row(&nav, r, label, on);
+            change += clicked;
+            let (words, size) = if i == CAREER {
+                let climbs = &self.career[self.who];
+                let hardest = climbs.iter().map(|c| c.grade).max();
+                let s = if climbs.len() == 1 { "" } else { "S" };
+                let best = hardest.map_or(String::new(), |g| format!("   HARDEST V{g}"));
+                let at = if pages > 1 { format!("   PAGE {}/{pages}", self.page + 1) } else { String::new() };
+                (format!("{} CLIMB{s}{best}{at}", climbs.len()), 20.0)
+            } else {
+                self.who_row(i, on)
+            };
+            self.art.text(&words, centre, r.y + r.h * 0.5, size * u, 0.5, INK, None);
+        }
+
+        // The career, newest climb first.
+        let top = frame.y + 332.0 * u;
+        let columns = [16.0, 400.0, 495.0, 600.0].map(|c| x + c * u);
+        for (cx, s) in columns.iter().zip(["SETTING", "LEVEL", "LENGTH", "TIME"]) {
+            self.art.text(s, *cx, top, 18.0 * u, 0.0, hex(0xC4472F), None);
+        }
+        let climbs = &self.career[self.who];
+        for (i, c) in climbs.iter().rev().skip(self.page * SHOWN).take(SHOWN).enumerate() {
+            let y = top + (34.0 + i as f32 * 36.0) * u;
+            if i % 2 == 0 {
+                round_rect(Rect::new(x, y - 17.0 * u, wide, 34.0 * u), 9.0 * u, hex(0xFFEDC4));
+            }
+            let place = c.problem().map_or(c.setting().to_string(), |p| format!("{}: {p}", c.setting()));
+            let time = c.time() + if c.flash { "  FLASH" } else { "" };
+            for (cx, s) in columns.iter().zip([place, format!("V{}", c.grade), c.length(), time]) {
+                self.art.text(&s, *cx, y, 19.0 * u, 0.0, INK, None);
+            }
+        }
+        if climbs.is_empty() {
+            let mid = x + wide * 0.5;
+            self.art.text("NO CLIMBS YET", mid, top + 130.0 * u, 28.0 * u, 0.5, INK, None);
+            self.art.text("REACH THE TOP OF A ROUTE AND IT SHOWS UP HERE", mid, top + 168.0 * u, 19.0 * u, 0.5, INK, None);
+        }
+
+        let left = frame.x + 34.0 * u;
+        self.portrait(Rect::new(left, frame.y + 88.0 * u, 360.0 * u, 490.0 * u), nav.mouse);
+        let mut pick = nav.ok.map(|_| self.sel);
+        for (i, label, y) in [(EDIT, "EDIT CHARACTER", 598.0), (BACK, "BACK", 664.0)] {
+            let r = Rect::new(left, frame.y + y * u, 360.0 * u, 50.0 * u);
+            let hover = r.contains(nav.mouse);
+            if hover && (nav.moved || nav.click) {
+                self.sel = i;
+            }
+            if hover && nav.click {
+                pick = Some(i);
+            }
+            panel(r, 15.0 * u, 4.0 * u, if self.sel == i { hex(0xFFD23F) } else { WHITE });
+            self.art.text(label, r.x + r.w * 0.5, r.y + r.h * 0.5, 23.0 * u, 0.5, INK, None);
+        }
+
+        let was = (self.who, self.page);
+        self.edit_who(change);
+        let turn = if self.sel == CAREER { change } else { 0 };
+        self.page = (self.page as i32 + turn).clamp(0, pages as i32 - 1) as usize;
+        if self.who != was.0 {
+            self.page = 0;
+        }
+        if (change != 0 && self.sel < CAREER) || self.page != was.1 {
+            self.audio.play(Sfx::Click, 0.6);
+        }
+
+        let next = match pick {
+            _ if nav.back => Screen::Title,
+            Some(BACK) => Screen::Title,
+            Some(EDIT) => Screen::Editor,
+            _ => return None,
+        };
+        self.audio.play(Sfx::Click, 0.8);
+        self.save_profiles();
+        if matches!(next, Screen::Editor) {
+            self.open_editor(self.who);
+        }
+        Some(next)
+    }
+
     fn open_editor(&mut self, who: usize) {
         while get_char_pressed().is_some() {} // forget keys typed during play
         self.who = who;
@@ -287,7 +544,6 @@ impl App {
         panel(frame, 28.0 * u, 5.0 * u, CREAM);
         self.art.text("YOUR CLIMBER", w * 0.5, frame.y + 44.0 * u, 44.0 * u, 0.5, hex(0xFF7F6B), Some(INK));
 
-        let blink = if (self.t * 2.0).fract() < 0.5 { "_" } else { " " };
         let mut change = nav.side;
         let mut done = nav.back;
         let mut surprise = false;
@@ -306,18 +562,9 @@ impl App {
                 done |= i == 11 && pressed;
                 continue;
             }
-            round_rect(r, 13.0 * u, if on { hex(0xFFD23F) } else { hex(0xFFE7B0) });
+            let (centre, clicked) = self.arrow_row(&nav, r, label, on);
+            change += clicked;
             let mid = r.y + r.h * 0.5;
-            self.art.text(label, r.x + 16.0 * u, mid, 20.0 * u, 0.0, hex(0xC4472F), None);
-            let (left, right) = (r.x + 190.0 * u, r.x + r.w - 26.0 * u);
-            for (x, dir) in [(left, -1), (right, 1)] {
-                let tip = 9.0 * u * dir as f32;
-                draw_triangle(vec2(x + tip, mid), vec2(x - tip, mid - 11.0 * u), vec2(x - tip, mid + 11.0 * u), INK);
-                if hover && nav.click && (nav.mouse.x - x).abs() < 28.0 * u {
-                    change += dir;
-                }
-            }
-            let centre = (left + right) * 0.5;
             let p = &self.profiles[self.who];
             let swatch = |table: &[Color], n: u8| {
                 let c = table[n as usize % table.len()];
@@ -326,9 +573,10 @@ impl App {
             let words = |s: &str, size: f32| self.art.text(s, centre, mid, size * u, 0.5, INK, None);
             let l = &p.look;
             match i {
-                0 => words(&format!("PLAYER {}", self.who + 1), 22.0),
-                1 => words(&format!("{}{}", p.name, if on { blink } else { "" }), 24.0),
-                2 => words(&format!("{}{}", p.bio, if on { blink } else { "" }), 20.0),
+                0..=2 => {
+                    let (s, size) = self.who_row(i, on);
+                    words(&s, size);
+                }
                 3 => swatch(&SKINS, l.skin),
                 4 => words(HAIRS[l.hair as usize % HAIRS.len()], 22.0),
                 5 => swatch(&HAIR, l.hair_color),
@@ -339,28 +587,11 @@ impl App {
             }
         }
 
-        // Always read typing, so keys pressed on other rows don't pile up.
-        let p = &mut self.profiles[self.who];
-        let mut scrap = String::new();
-        let (text, max) = match self.sel {
-            1 => (&mut p.name, NAME_LEN),
-            2 => (&mut p.bio, BIO_LEN),
-            _ => (&mut scrap, BIO_LEN),
-        };
-        let upper = self.sel == 1;
-        Self::typing(&mut self.erase_at, text, max, upper, |c| c.is_ascii_graphic() || c == ' ');
+        self.edit_who(change);
         if change != 0 {
             let turn = |n: &mut u8, len: usize| *n = (*n as i32 + change).rem_euclid(len as i32) as u8;
-            let preset = |text: &mut String, list: &[&str]| {
-                let at = list.iter().position(|s| s == text);
-                let next = at.map_or(0, |i| (i as i32 + change).rem_euclid(list.len() as i32) as usize);
-                *text = list[next].into();
-            };
-            let l = &mut p.look;
+            let l = &mut self.profiles[self.who].look;
             match self.sel {
-                0 => self.who = (self.who as i32 + change).rem_euclid(MAX_LOCAL as i32) as usize,
-                1 => preset(&mut p.name, &NAMES),
-                2 => preset(&mut p.bio, &BIOS),
                 3 => turn(&mut l.skin, SKINS.len()),
                 4 => turn(&mut l.hair, HAIRS.len()),
                 5 => turn(&mut l.hair_color, HAIR.len()),
@@ -377,30 +608,7 @@ impl App {
             self.audio.play(Sfx::Cheer, 0.6);
         }
 
-        // Profile card with a live preview.
-        let card = Rect::new(frame.x + 34.0 * u, frame.y + 88.0 * u, 360.0 * u, 626.0 * u);
-        panel(card, 20.0 * u, 4.0 * u, hex(0x7ED0D6));
-        let p = self.profiles[self.who].clean();
-        let floor = Rect::new(card.x, card.y + 430.0 * u, card.w, 40.0 * u);
-        draw_rectangle(floor.x, floor.y, floor.w, floor.h, hex(0x3C6FD1));
-        draw_rectangle(floor.x, floor.y, floor.w, 4.0 * u, INK);
-        let k = 200.0 * u;
-        let mut model = sim::Player::new(practice(), 0, p.clone(), Default::default());
-        for v in [&mut model.s, &mut model.h].into_iter().chain(&mut model.limb) {
-            v.x -= 1.0; // stands at x = 1
-        }
-        model.facing = if nav.mouse.x < card.x + card.w * 0.5 { -1.0 } else { 1.0 };
-        let mut view = View::of(&model);
-        for hand in 0..2 {
-            view.limb[hand][1] += (self.t * 2.2).sin() * 0.015;
-        }
-        let cam = Cam { rect: Rect::new(card.x, card.y, card.w, 436.0 * u + FLOOR_SHOWN * k), x: 0.0, y: 0.0, k };
-        climber(&cam, &view, self.t);
-        let mid = card.x + card.w * 0.5;
-        self.art.text(&p.name, mid, card.y + 502.0 * u, 36.0 * u, 0.5, shade(tag_color(&p.look), 1.1), Some(INK));
-        for (i, line) in two_lines(&p.bio).iter().enumerate() {
-            self.art.text(line, mid, card.y + (548.0 + i as f32 * 28.0) * u, 20.0 * u, 0.5, INK, None);
-        }
+        self.portrait(Rect::new(frame.x + 34.0 * u, frame.y + 88.0 * u, 360.0 * u, 626.0 * u), nav.mouse);
         if done {
             self.audio.play(Sfx::Click, 0.8);
             self.save_profiles();
@@ -417,12 +625,31 @@ impl App {
             let c = if i == 0 { hex(0xFFD23F) } else { hex(0xFF7F6B) };
             self.art.text(word, w * 0.5, y, 104.0 * u, 0.5, c, Some(INK));
         }
-        let nav = self.nav();
+        let mut nav = self.nav();
         let items = ["SOLO", "CO-OP", "SETTINGS", "QUIT"].map(String::from);
+        // The avatar sits above the first button, and to the right of them all.
+        let was = self.sel;
+        if self.sel == AVATAR && (nav.step != 0 || nav.side < 0) {
+            self.sel = if nav.step < 0 { items.len() - 1 } else { 0 };
+        } else if self.sel != AVATAR && (nav.side > 0 || (self.sel == 0 && nav.step < 0)) {
+            self.sel = AVATAR;
+        }
+        if self.sel != was {
+            nav.step = 0;
+            self.audio.play(Sfx::Click, 0.5);
+        }
+        let clicked = self.avatar(&nav);
         let pick = self.menu(&nav, &items, h * 0.5 - 90.0 * u, 430.0 * u);
         let foot = "MOUSE, KEYBOARD, TOUCH OR GAMEPAD";
         self.art.text(foot, w * 0.5, h - 26.0 * u, 18.0 * u, 0.5, CREAM, Some(INK));
-        match pick?.0 {
+        if clicked {
+            self.audio.play(Sfx::Click, 0.8);
+        }
+        match if clicked { AVATAR } else { pick?.0 } {
+            AVATAR => {
+                (self.who, self.page) = (0, 0);
+                Some(Screen::Profile)
+            }
             0 => Some(Screen::Maps { lan: false }),
             1 => Some(Screen::Coop),
             2 => Some(Screen::Settings),
@@ -458,12 +685,8 @@ impl App {
     }
 
     fn settings(&mut self) -> Option<Screen> {
-        match self.submenu("SETTINGS", &["EDIT CLIMBER", "HOW TO PLAY"])? {
-            0 => {
-                self.open_editor(0);
-                Some(Screen::Editor)
-            }
-            1 => Some(Screen::Help),
+        match self.submenu("SETTINGS", &["HOW TO PLAY"])? {
+            0 => Some(Screen::Help),
             _ => Some(Screen::Title),
         }
     }
@@ -743,7 +966,16 @@ impl App {
                     self.fx.confetti(s + vec2(0.0, 0.5));
                     let flash = v.attempts[v.route as usize] == 1;
                     let word = if flash { "FLASHED" } else { "SENT" };
-                    self.fx.shout(s + vec2(0.0, 0.75), format!("V{} {word}!", gym.routes[v.route as usize].grade));
+                    let route = &gym.routes[v.route as usize];
+                    self.fx.shout(s + vec2(0.0, 0.75), format!("V{} {word}!", route.grade));
+                    let seat = snap.you.iter().position(|id| *id == Some(v.id));
+                    let human = |seat: &usize| g.locals.iter().any(|l| l.slot as usize == *seat && l.device != Device::Demo);
+                    if let Some(seat) = seat.filter(human) {
+                        let metres = gym.holds[route.first + route.count - 1].pos.y;
+                        let climb = Climb { map: gym.map, grade: route.grade, metres, secs: v.clock, flash };
+                        g.cards[seat] = Some((climb, 0.0));
+                        self.record(seat, climb);
+                    }
                 }
                 if v.cheers != old.cheers {
                     self.audio.play(Sfx::Cheer, vol);
@@ -754,7 +986,9 @@ impl App {
         g.seen = snap.players.clone();
         let done = snap.board[..gym.routes.len()].iter().all(|t| *t > 0.0);
         if done && !g.cleared {
-            g.banner = 6.0;
+            // Whoever sent a lone route gets an overview that says as much.
+            let mine = g.cards.iter().any(|c| c.is_some());
+            g.banner = if gym.map != GYM && mine { 0.0 } else { 6.0 };
             self.audio.play(Sfx::Top, 1.0);
         }
         g.cleared = done;
@@ -766,9 +1000,10 @@ impl App {
         }
     }
 
-    fn hot_join(&mut self, g: &mut Game) {
+    /// `enter_used`: Enter has just closed an overview, so it isn't someone joining.
+    fn hot_join(&mut self, g: &mut Game, enter_used: bool) {
         let mut new = vec![];
-        if is_key_pressed(KeyCode::Enter) {
+        if is_key_pressed(KeyCode::Enter) && !enter_used {
             new.push(Device::Keys);
         }
         if is_key_pressed(KeyCode::Space) {
@@ -786,6 +1021,7 @@ impl App {
             match (0..MAX_LOCAL as u8).find(|s| g.locals.iter().all(|l| l.slot != *s)) {
                 Some(slot) => {
                     g.waiting[slot as usize] = 0.0;
+                    g.cards[slot as usize] = None;
                     g.locals.push(Local::new(slot, d));
                 }
                 None => self.say("FOUR PLAYERS PER COMPUTER IS THE MAX"),
@@ -845,7 +1081,13 @@ impl App {
             if g.locals.len() > 1 {
                 g.locals.retain(|l| !gone.contains(&l.device) && !(backspace && l.device == Device::Keys));
             }
-            self.hot_join(g);
+            let solo = g.locals.iter().all(|l| l.device != Device::Keys);
+            let reading = |l: &Local| l.device == Device::Mouse && g.card(l.slot).is_some();
+            let enter_used = solo && g.locals.iter().any(reading);
+            self.hot_join(g, enter_used);
+            for (_, age) in g.cards.iter_mut().flatten() {
+                *age += dt;
+            }
         }
 
         let rects = g.layout();
@@ -865,10 +1107,18 @@ impl App {
                 l.focus += (to - l.focus) * if far { 1.0 } else { 1.0 - (-dt * 5.0).exp() };
             }
             let cam = Cam::new(*rect, g.locals[i].focus, g.locals[i].zoom, gym);
-            let pills = view.as_ref().map(|v| self.pills(gym, rect, v, device)).unwrap_or_default();
+            let card = g.card(slot);
+            let pills = view.as_ref().filter(|_| card.is_none()).map(|v| self.pills(gym, rect, v, device)).unwrap_or_default();
+            if let Some((_, age)) = card.filter(|_| !g.paused && !toggled) {
+                // A moment's grace, so a press meant for the wall doesn't close it unread.
+                if age > CARD_DELAY + 0.3 && self.closes_card(rect, device, solo_keyboard) {
+                    g.cards[slot as usize] = None;
+                    self.audio.play(Sfx::Click, 0.8);
+                }
+            }
             if let Some(v) = &view {
                 let l = &mut g.locals[i];
-                if g.paused {
+                if g.paused || card.is_some() {
                     l.ctl.walk = 0.0;
                 } else {
                     let m = Vec2::from(mouse_position());
@@ -894,6 +1144,9 @@ impl App {
 
         for (cam, view, device, slot, pills) in &scenes {
             self.draw_view(g, gym, cam, view.as_ref(), *device, *slot, pills);
+            if let Some((climb, _)) = g.card(*slot) {
+                self.overview(&cam.rect, &climb, *device);
+            }
         }
         let (w, h, u) = (screen_width(), screen_height(), self.u);
         if g.locals.len() > 1 {
@@ -921,8 +1174,12 @@ impl App {
                 self.art.text(word, w * 0.5, h * 0.5, 44.0 * u, 0.5, CREAM, Some(INK));
             }
         }
-        g.banner -= dt;
-        if g.banner > 0.0 {
+        // The big banner waits for the overviews to be read.
+        let reading = g.locals.iter().any(|l| g.cards[l.slot as usize].is_some());
+        if !reading {
+            g.banner -= dt;
+        }
+        if g.banner > 0.0 && !reading {
             let s = 74.0 * u * (1.0 + (self.t * 5.0).sin() * 0.04);
             let (title, sub) = if gym.map == GYM {
                 ("GYM CLEARED!", "V1 TO V12, ALL SENT".to_string())
@@ -995,6 +1252,50 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Where a view's overview card goes, and the button on it.
+    fn card_spots(rect: &Rect) -> (Rect, Rect) {
+        let u = view_unit(rect);
+        let card = Rect::new(rect.x + rect.w * 0.5 - 200.0 * u, rect.y + rect.h * 0.5 - 190.0 * u, 400.0 * u, 380.0 * u);
+        (card, Rect::new(card.x + 60.0 * u, card.y + 312.0 * u, 280.0 * u, 46.0 * u))
+    }
+
+    fn closes_card(&self, rect: &Rect, d: Device, solo_keyboard: bool) -> bool {
+        let enter = is_key_pressed(KeyCode::Enter);
+        match d {
+            Device::Mouse => {
+                let on_button = Self::card_spots(rect).1.contains(mouse_position().into());
+                let click = on_button && is_mouse_button_pressed(MouseButton::Left);
+                click || is_key_pressed(KeyCode::Space) || (solo_keyboard && enter)
+            }
+            Device::Keys => enter,
+            Device::Pad(id) => self.pads.pressed.contains(&(id, Button::South)),
+            Device::Demo => true,
+        }
+    }
+
+    /// What you just climbed.
+    fn overview(&self, rect: &Rect, c: &Climb, d: Device) {
+        let u = view_unit(rect);
+        let (card, button) = Self::card_spots(rect);
+        draw_rectangle(rect.x, rect.y, rect.w, rect.h, alpha(INK, 0.45));
+        panel(card, 24.0 * u, 5.0 * u, CREAM);
+        let mid = card.x + card.w * 0.5;
+        let title = if c.flash { "FLASHED!" } else { "SENT!" };
+        self.art.text(title, mid, card.y + 42.0 * u, 44.0 * u, 0.5, hex(0xFFD23F), Some(INK));
+        self.art.text(c.problem().unwrap_or("NICE CLIMBING"), mid, card.y + 84.0 * u, 20.0 * u, 0.5, INK, None);
+        let rows = [("TIME", c.time()), ("LEVEL", format!("V{}", c.grade)), ("LENGTH", c.length()), ("SETTING", c.setting().into())];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let r = Rect::new(card.x + 24.0 * u, card.y + (106.0 + i as f32 * 43.0) * u, card.w - 48.0 * u, 36.0 * u);
+            round_rect(r, 10.0 * u, hex(0xFFE7B0));
+            self.art.text(label, r.x + 14.0 * u, r.y + r.h * 0.5, 18.0 * u, 0.0, hex(0xC4472F), None);
+            self.art.text(value, r.x + r.w - 14.0 * u, r.y + r.h * 0.5, 21.0 * u, 1.0, INK, None);
+        }
+        self.art.text("ADDED TO YOUR CAREER", mid, card.y + 292.0 * u, 16.0 * u, 0.5, hex(0xC4472F), None);
+        panel(button, 14.0 * u, 4.0 * u, hex(0xFFD23F));
+        let label = format!("{}  CONTINUE", d.action_keys()[0]);
+        self.art.text(&label, mid, button.y + button.h * 0.5, 21.0 * u, 0.5, INK, None);
     }
 
     /// Action buttons for a view: (0 = climb, 1 = let go, 2 = cheer), rectangle, label.
@@ -1277,7 +1578,9 @@ async fn play(opt: Options) {
         pads: Pads::new(),
         fx: Fx::default(),
         profiles: save_to.as_deref().map_or_else(profile::fresh, profile::load),
+        career: save_to.as_deref().map_or_else(Career::default, |p| career::load(&p.with_file_name("career.txt"))),
         save_to,
+        page: 0,
         who: 0,
         erase_at: 0.0,
         sel: 0,
@@ -1327,8 +1630,9 @@ async fn play(opt: Options) {
             Screen::Help => app.help(),
             Screen::Editor => {
                 app.backdrop();
-                app.editor().then_some(Screen::Settings)
+                app.editor().then_some(Screen::Profile)
             }
+            Screen::Profile => app.profile(),
             Screen::Game(g) => app.game(g, dt),
         };
         if let Some(s) = next {
